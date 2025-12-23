@@ -1,0 +1,103 @@
+name: Build & Deploy to ECS
+
+on:
+  push:
+    branches: [ main ]
+
+env:
+  AWS_REGION: eu-west-1
+  PROJECT: booking-app
+  # Optionally set ECS cluster name via secret ECS_CLUSTER_NAME; otherwise the script will default to ${PROJECT}-cluster
+  ECS_CLUSTER_NAME: ""
+
+jobs:
+  build_and_push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+
+      - name: Build & push frontend
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          docker build -t frontend:latest -f frontend-react/booking-frontend/dockerfile frontend-react/booking-frontend
+          docker tag frontend:latest ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/frontend:latest
+          docker push ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/frontend:latest
+
+      - name: Build & push booking (Laravel)
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          docker build -t booking:latest -f laravel-booking-service/booking-service/dockerfile laravel-booking-service/booking-service
+          docker tag booking:latest ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/booking-service:latest
+          docker push ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/booking-service:latest
+
+      - name: Build & push pricing (Python)
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          docker build -t pricing:latest -f pricing-service-python/dockerfile pricing-service-python
+          docker tag pricing:latest ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/pricing-service:latest
+          docker push ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/pricing-service:latest
+
+      - name: Build & push weather (PHP)
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          docker build -t weather:latest -f weather-service-php/dockerfile weather-service-php
+          docker tag weather:latest ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/weather-service:latest
+          docker push ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/weather-service:latest
+
+  deploy:
+    needs: build_and_push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy services (register and update)
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          PROJECT: ${{ env.PROJECT }}
+          # ECS_CLUSTER_NAME can be provided as a secret; otherwise we'll default to ${PROJECT}-cluster in the run step
+          ECS_CLUSTER_NAME: ${{ secrets.ECS_CLUSTER_NAME }}
+        run: |
+          set -euo pipefail
+
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          CLUSTER=${ECS_CLUSTER_NAME:-${PROJECT}-cluster}
+
+          FRONTEND_IMAGE=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/frontend:latest
+          BOOKING_IMAGE=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/booking-service:latest
+          PRICING_IMAGE=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/pricing-service:latest
+          WEATHER_IMAGE=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/weather-service:latest
+
+          register_and_update() {
+            svc=$1; image=$2
+            td=$(aws ecs describe-task-definition --task-definition ${PROJECT}-${svc} --query 'taskDefinition' --output json)
+            echo "$td" | jq 'del(.status,.taskDefinitionArn,.requiresAttributes,.revision,.compatibilities,.registeredAt,.registeredBy)' > /tmp/td.json
+            jq --arg img "$image" '.containerDefinitions[0].image=$img' /tmp/td.json > /tmp/td2.json
+            aws ecs register-task-definition --cli-input-json file:///tmp/td2.json > /tmp/registered.json
+            arn=$(jq -r '.taskDefinition.taskDefinitionArn' /tmp/registered.json)
+            aws ecs update-service --cluster $CLUSTER --service ${PROJECT}-${svc} --task-definition $arn --force-new-deployment
+            echo "Deployed ${svc} -> $arn"
+          }
+
+          register_and_update frontend "$FRONTEND_IMAGE"
+          register_and_update booking  "$BOOKING_IMAGE"
+          register_and_update pricing  "$PRICING_IMAGE"
+          register_and_update weather  "$WEATHER_IMAGE"
