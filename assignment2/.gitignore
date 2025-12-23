@@ -1,0 +1,40 @@
+## .gitignore - safe defaults for this project
+
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+
+# PHP / Composer
+/vendor/
+.env
+.env.*
+
+# Python
+myenv/
+venv/
+__pycache__/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan
+
+# Docker
+docker-compose.override.yml
+
+# Laravel / runtime
+/storage/
+
+# Local secrets and keys (DO NOT commit keys.txt)
+keys.txt
+
+# Editors
+.vscode/
+.idea/
+
+# OS generated files
+ehthumbs.db
+Thumbs.db
